@@ -152,4 +152,15 @@ describe.skipIf(!databaseUrl)("durable comment delivery on Postgres", () => {
       false,
     );
   });
+
+  it("keeps a legacy DM with a recorded delivery timestamp from being claimed again", async () => {
+    const row = await seed("legacy-sent");
+    await state.db.dmLog.update({
+      where: { id: row.id },
+      data: { dmSentAt: new Date(), status: "FAILED" },
+    });
+
+    expect(await claimCommentDelivery("automation", "legacy-sent", "dm")).toBe(false);
+    expect(await claimCommentDelivery("automation", "legacy-sent", "public")).toBe(true);
+  });
 });

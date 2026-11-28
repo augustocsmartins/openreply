@@ -1,6 +1,14 @@
 import { prisma } from "@/lib/db/client";
+import type { DmStatus } from "@/app/generated/prisma/enums";
 
 export const MAX_COMMENT_SEND_ATTEMPTS = 3;
+
+export function hasConfirmedCommentDm(log: {
+  status: DmStatus;
+  dmSentAt: Date | null;
+}) {
+  return log.status === "SENT" || log.dmSentAt != null;
+}
 
 // A durable, atomic claim precedes the external side effect. If the process
 // crashes or the final log write fails, an uncertain send must not be repeated.
@@ -16,6 +24,7 @@ export async function claimCommentDelivery(
       ...(leg === "dm"
         ? {
             status: { not: "SENT" as const },
+            dmSentAt: null,
             dmDeliveryUnconfirmed: false,
             attempts: { lt: MAX_COMMENT_SEND_ATTEMPTS },
           }

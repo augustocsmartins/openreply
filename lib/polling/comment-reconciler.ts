@@ -7,14 +7,10 @@
  * replied to, never DM'd.
  *
  * This sweep is deliberately narrow. For each active campaign it looks only at
- * that campaign's post, only at recent comments, and acts on a comment ONLY when
- * both are true:
- *   1. the comment matches the campaign keyword, and
- *   2. the account owner has not already replied to it.
- * The reply check reads the comment's actual replies on Instagram, so a comment
- * you (or the tool) already answered is skipped — the poll never re-touches
- * handled comments. Each sweep is capped so it can never flood the comment API
- * (which Instagram rate-limits aggressively, error 368).
+ * that campaign's post and only at recent comments matching its keywords.
+ * A reply from the account owner suppresses new public replies. A comment
+ * with no campaign log and an existing owner reply is left alone. For a tracked
+ * comment the public reply and DM are reconciled independently.
  *
  * It runs on an interval in the worker process because Vercel's free crons only
  * fire once a day. Matching and sending reuse the worker's processComment, so
@@ -25,7 +21,7 @@
  * filter on the account to widen results.
  */
 
-import { MAX_COMMENT_SEND_ATTEMPTS } from "@/lib/queue/comment-delivery";
+import { hasConfirmedCommentDm, MAX_COMMENT_SEND_ATTEMPTS } from "@/lib/queue/comment-delivery";
 import { hasLegacyUnconfirmedDelivery } from "@/lib/instagram/delivery-errors";
 import { prisma } from "@/lib/db/client";
 import { getDMQueue } from "@/lib/queue/client";
@@ -206,9 +202,8 @@ async function sweepCampaign({
       continue;
     }
 
-    // Keep only comments that (a) aren't the account's own, (b) match the
-    // keyword, and (c) have no reply from the account owner yet.
-    const needsAction = comments.filter((c) => {
+    const ownerReplies = new Set<string>();
+    const matchedComments = comments.filter((c) => {
       const authorId = c.from?.id;
       if (!authorId || authorId === account.instagramId) return false;
 
@@ -227,41 +222,41 @@ async function sweepCampaign({
       );
       if (ownerReplied) {
         stat.alreadyReplied += 1;
-        return false;
+        ownerReplies.add(c.id);
       }
       return true;
     });
-    if (needsAction.length === 0) continue;
+    if (matchedComments.length === 0) continue;
 
-    // Second guard against races: skip comments this campaign has already fully
-    // handled. "Fully handled" depends on the campaign: if it posts a public
-    // reply, the completion signal is publicReplySentAt (a DM alone is not
-    // enough — the reply still has to land); otherwise a SENT DM is enough. This
-    // is what lets a comment whose DM sent but whose public reply failed come
-    // back and retry the reply.
+    // Use both delivery legs to decide whether a tracked comment needs a retry.
     const logs = await prisma.dmLog.findMany({
       where: {
         automationId: automation.id,
-        commentId: { in: needsAction.map((c) => c.id) },
+        commentId: { in: matchedComments.map((c) => c.id) },
       },
       select: {
-        commentId: true, status: true, attempts: true, errorMessage: true,
+        commentId: true, status: true, dmSentAt: true, attempts: true, errorMessage: true,
         dmDeliveryUnconfirmed: true, publicReplySentAt: true,
         publicReplyDeliveryUnconfirmed: true,
       },
     });
-    const handledSet = new Set(logs.filter((log) => {
-      const dmStopped = log.status === "SENT" || log.status === "SKIPPED_PLAN_LIMIT" ||
-        log.dmDeliveryUnconfirmed || log.attempts >= MAX_COMMENT_SEND_ATTEMPTS ||
-        (log.status === "FAILED" && hasLegacyUnconfirmedDelivery(log.errorMessage));
-      const replyStopped = !automation.publicReplyEnabled ||
-        log.publicReplySentAt || log.publicReplyDeliveryUnconfirmed;
-      return dmStopped && replyStopped;
-    }).map((log) => log.commentId));
+    const logsByComment = new Map(logs.map((log) => [log.commentId, log]));
 
     // Oldest first, so whoever commented earliest gets answered first, capped.
-    const fresh = needsAction
-      .filter((c) => !handledSet.has(c.id))
+    const fresh = matchedComments
+      .filter((c) => {
+        const log = logsByComment.get(c.id);
+        const ownerReplied = ownerReplies.has(c.id);
+        if (!log) return !ownerReplied;
+        if (log.status === "SKIPPED_PLAN_LIMIT") return false;
+
+        const dmStopped = hasConfirmedCommentDm(log) || log.dmDeliveryUnconfirmed ||
+          log.attempts >= MAX_COMMENT_SEND_ATTEMPTS ||
+          (log.status === "FAILED" && hasLegacyUnconfirmedDelivery(log.errorMessage));
+        const replyStopped = ownerReplied || !automation.publicReplyEnabled ||
+          log.publicReplySentAt || log.publicReplyDeliveryUnconfirmed;
+        return !(dmStopped && replyStopped);
+      })
       .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
       .slice(0, MAX_NEW_PER_SWEEP);
 
@@ -279,6 +274,7 @@ async function sweepCampaign({
         commenterId: c.from!.id,
         commenterName: c.from?.username,
         mediaId,
+        ...(ownerReplies.has(c.id) ? { publicReplyAlreadySeen: true } : {}),
         // When the sweep is looking at an ad, the campaign is bound to the post
         // the ad was made from: without this the worker matches nothing and
         // drops the comment, so the sweep would enqueue it again every five
