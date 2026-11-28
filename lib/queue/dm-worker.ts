@@ -4,7 +4,7 @@ import {
   isConfirmedSendRejection,
   isDeliveryUnconfirmed,
 } from "@/lib/instagram/delivery-errors";
-import { claimCommentDelivery, MAX_COMMENT_SEND_ATTEMPTS } from "./comment-delivery";
+import { claimCommentDelivery, hasConfirmedCommentDm, MAX_COMMENT_SEND_ATTEMPTS } from "./comment-delivery";
 import { createHash } from "node:crypto";
 import { UnrecoverableError, Worker, type Job } from "bullmq";
 import {
@@ -323,6 +323,7 @@ async function holdComment(
     automationId,
     commentId,
     status: { not: "SENT" as const },
+    dmSentAt: null,
     dmDeliveryUnconfirmed: ownsClaim,
     attempts: { lt: MAX_COMMENT_SEND_ATTEMPTS },
   };
@@ -466,8 +467,8 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       existingLog.dmDeliveryUnconfirmed = true;
     }
 
-    const alreadyDmd = existingLog?.status === "SENT";
-    const alreadyPublicReplied = Boolean(existingLog?.publicReplySentAt);
+    const alreadyDmd = existingLog && hasConfirmedCommentDm(existingLog);
+    const alreadyPublicReplied = job.data.publicReplyAlreadySeen || Boolean(existingLog?.publicReplySentAt);
     const needsDm = !alreadyDmd && !existingLog?.dmDeliveryUnconfirmed &&
       (existingLog?.attempts ?? 0) < MAX_COMMENT_SEND_ATTEMPTS;
 
@@ -569,7 +570,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     if (
       automation.publicReplyEnabled &&
       replyPool.length > 0 &&
-      !existingLog?.publicReplySentAt &&
+      !alreadyPublicReplied &&
       !existingLog?.publicReplyDeliveryUnconfirmed &&
       await claimCommentDelivery(automation.id, commentId, "public")
     ) {
@@ -625,7 +626,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     const privateReplyUsedBy = await prisma.dmLog.findFirst({
       where: {
         commentId,
-        status: "SENT",
+        OR: [{ status: "SENT" }, { dmSentAt: { not: null } }],
         automationId: { not: automation.id },
       },
       select: { automation: { select: { name: true } } },

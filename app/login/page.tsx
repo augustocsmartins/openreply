@@ -1,4 +1,4 @@
-import { EMAIL_PROVIDER_ID, signIn } from "@/lib/auth";
+import { auth, EMAIL_PROVIDER_ID, signIn } from "@/lib/auth";
 import { getI18n } from "@/lib/i18n/server";
 import { getCampaignTemplate } from "@/lib/templates/campaign-templates";
 import { DemoNotice } from "@/components/demo-notice";
@@ -6,6 +6,7 @@ import { isPublicDemoHost } from "@/lib/env";
 import { LogoMark } from "@/components/site/logo";
 import { siteClass } from "@/components/site/shell";
 import Link from "next/link";
+import { redirect } from "next/navigation";
 import { ArrowUpRightIcon, CaretLeftIcon } from "@/components/site/icons";
 import "../site.css";
 
@@ -57,6 +58,9 @@ export default async function LoginPage({
       </div>
     );
   }
+
+  const session = await auth();
+  if (session?.user?.id) redirect("/dashboard");
 
   const params = await searchParams;
   const checkEmail = params.checkEmail === "1";

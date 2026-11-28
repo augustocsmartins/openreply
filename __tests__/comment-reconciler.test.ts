@@ -122,6 +122,7 @@ describe("comment polling does not recreate unsafe sends", () => {
       errorMessage: "MetaApiError 1: An unknown error has occurred.",
     },
     { status: "PENDING", attempts: 1, dmDeliveryUnconfirmed: true },
+    { status: "FAILED", attempts: 1, dmSentAt: new Date() },
   ])(
     "leaves an unsafe old comment alone while continuing new comments: %j",
     async (state) => {
@@ -135,4 +136,25 @@ describe("comment polling does not recreate unsafe sends", () => {
         expect(data.commentId).toBe("new");
     },
   );
+
+  it("recovers a tracked DM after an owner reply and leaves untracked replies alone", async () => {
+    const reply = { replies: { data: [{ from: { id: "owner" } }] } };
+    readComments.mockResolvedValue(
+      ["tracked", "manual"].map((id) => ({
+        id,
+        text: "AI",
+        from: { id: "reader" },
+        timestamp: new Date().toISOString(),
+        ...reply,
+      })),
+    );
+    mockPrisma.dmLog.findMany.mockResolvedValue([
+      { commentId: "tracked", status: "PENDING", attempts: 0, dmSentAt: null },
+    ]);
+
+    await reconcileComments();
+    expect(queueAdd).toHaveBeenCalledExactlyOnceWith("process-comment",
+      expect.objectContaining({ commentId: "tracked", publicReplyAlreadySeen: true }),
+    );
+  });
 });

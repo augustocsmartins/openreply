@@ -243,12 +243,12 @@ beforeEach(() => {
   mockPrisma.dmLog.findUnique.mockResolvedValue(null);
   mockPrisma.dmLog.create.mockResolvedValue({});
   // Two different lookups share findFirst: the cross-campaign private-reply
-  // check (keyed on status SENT) and the postback's name lookup. Only the
+  // check and the postback's name lookup. Only the
   // latter should resolve by default, or every comment would look like a
   // duplicate of an already-answered one.
   mockPrisma.dmLog.findFirst.mockImplementation(
-    async (args: { where?: { status?: string } } = {}) =>
-      args.where?.status === "SENT" ? null : { commenterName: "commenter_user" }
+    async (args: { where?: { OR?: unknown[] } } = {}) =>
+      args.where?.OR ? null : { commenterName: "commenter_user" }
   );
   mockPrisma.dmLog.upsert.mockResolvedValue({});
   mockPrisma.dmLog.update.mockReset().mockResolvedValue({});
@@ -927,8 +927,8 @@ describe("DM Worker — Full Pipeline", () => {
 describe("DM Worker — one private reply per comment", () => {
   it("should skip a campaign when another already used the comment's private reply", async () => {
     mockPrisma.dmLog.findFirst.mockImplementation(
-      async (args: { where?: { status?: string } } = {}) =>
-        args.where?.status === "SENT"
+      async (args: { where?: { OR?: unknown[] } } = {}) =>
+        args.where?.OR
           ? { automation: { name: "openreply 1" } }
           : { commenterName: "commenter_user" }
     );
@@ -1090,6 +1090,32 @@ describe("DM Worker — one private reply per comment", () => {
         data: expect.objectContaining({ status: "SENT" }),
       })
     );
+  });
+
+  it("recovers only the DM when polling observed the account's public reply", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([{
+      ...mockAutomation,
+      publicReplyEnabled: true,
+      publicReplyMessages: ["Thanks!"],
+    }]);
+
+    await getProcessor()(createMockJob({ ...mockJobData, publicReplyAlreadySeen: true }));
+
+    expect(mockSendPrivateReply).toHaveBeenCalledOnce();
+    expect(mockPrisma.dmLog.updateMany).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ publicReplyDeliveryUnconfirmed: true }),
+      }),
+    );
+  });
+
+  it("skips the private leg when a legacy failed log has a delivery timestamp", async () => {
+    mockPrisma.dmLog.findUnique.mockResolvedValue({ status: "FAILED", dmSentAt: new Date() });
+
+    await getProcessor()(createMockJob());
+
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockReserveWorkspaceDMSend).not.toHaveBeenCalled();
   });
 });
 
