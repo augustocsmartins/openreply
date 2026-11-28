@@ -84,7 +84,7 @@ git clone https://github.com/diwenne/openreply.git
 cd openreply
 npm install
 cp .env.example .env      # then fill in the values, see docs/setup.md
-docker-compose up -d      # starts Postgres and Redis
+docker compose -f docker-compose.app.yml up -d  # starts Postgres and Redis
 npm run db:generate
 npm run db:migrate
 npm run dev               # web app on http://localhost:3000

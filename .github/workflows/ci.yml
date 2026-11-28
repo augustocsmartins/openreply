@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: TypeScript checks
@@ -39,6 +42,7 @@ jobs:
         run: npm test
 
       - name: Build
+        if: github.event_name == 'pull_request'
         run: npm run build
         env:
           DATABASE_URL: postgresql://postgres:postgres@localhost:5432/instrareply
@@ -54,3 +58,103 @@ jobs:
           INSTAGRAM_APP_SECRET: test
           FACEBOOK_APP_SECRET: test
           WEBHOOK_VERIFY_TOKEN: test
+
+  build:
+    name: Build and publish image
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    concurrency:
+      group: publish-${{ github.ref }}
+      queue: max
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute release metadata
+        id: release
+        shell: bash
+        run: |
+          existing_tag="$(git tag --points-at "$GITHUB_SHA" --sort=-v:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !seen {print; seen=1}')"
+          if [ -n "$existing_tag" ]; then
+            echo "This commit was already tagged as $existing_tag." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          last_tag="$(git tag --sort=-v:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !seen {print; seen=1}')"
+          if [ -n "$last_tag" ] && git merge-base --is-ancestor "$GITHUB_SHA" "$last_tag"; then
+            echo "A newer commit was already published as $last_tag." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          message="$(git log -1 --format=%B "$GITHUB_SHA")"
+          if [ -z "$last_tag" ]; then
+            version=v1.0.0
+          else
+            IFS=. read -r major minor patch <<< "${last_tag#v}"
+            if grep -qi '#major' <<< "$message"; then
+              version="v$((10#$major + 1)).0.0"
+            elif grep -qi '#minor' <<< "$message"; then
+              version="v$major.$((10#$minor + 1)).0"
+            else
+              version="v$major.$minor.$((10#$patch + 1))"
+            fi
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          repository="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/$repository" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        if: steps.release.outputs.version != ''
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        if: steps.release.outputs.version != ''
+        uses: docker/login-action@v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and publish
+        if: steps.release.outputs.version != ''
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.release.outputs.image }}:${{ steps.release.outputs.version }}
+            ${{ steps.release.outputs.image }}:latest
+            ${{ steps.release.outputs.image }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.release.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Publish version tag for Dokploy
+        if: steps.release.outputs.version != ''
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          IMAGE: ${{ steps.release.outputs.image }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$VERSION" -m "$IMAGE:$VERSION" "$GITHUB_SHA"
+          git push origin "refs/tags/$VERSION"
+
+          {
+            echo "## Image published"
+            echo ""
+            echo "For automatic deploys, set \`APP_IMAGE=$IMAGE:latest\`."
+            echo "For this version, use \`APP_IMAGE=$IMAGE:$VERSION\`."
+          } >> "$GITHUB_STEP_SUMMARY"
